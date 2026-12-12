@@ -28,6 +28,20 @@ pip install --user dist/updev-1.1.0-py3-none-any.whl
 
 설치 없이 그냥 쓰려면 `bin/updev`로 바로 실행해도 된다.
 
+> **PEP 668 (`externally-managed-environment`) 오류가 나면** `install.sh`를 쓰면 된다.
+> Debian 12 이후 시스템 파이썬은 `pip install`을 거부하는데(`--user`도 마찬가지),
+> 스크립트가 이걸 감지해서 `--break-system-packages`를 붙인다. `--no-deps`와 같이
+> 쓰므로 들어가는 건 updev 하나뿐이고 위치는 `~/.local`이라, apt가 관리하는 건
+> 건드리지 않는다. 손으로 설치할 때도 같은 플래그를 쓰면 된다:
+>
+> ```bash
+> pip install --user --no-deps --break-system-packages dist/updev-1.1.0-py3-none-any.whl
+> ```
+>
+> venv나 pipx는 여기서는 오히려 나쁘다. apt로 깐 백엔드(`picamera2`, `lgpio`,
+> `smbus2`)가 시스템 site-packages에 있어서 격리된 환경에서는 안 보이고,
+> 설치는 성공하는데 하드웨어만 조용히 사라진다.
+
 ---
 
 ## 1. 파이썬 패키지

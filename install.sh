@@ -99,14 +99,37 @@ if [ "$DO_WHEEL" = 1 ]; then
     WHEEL=$(ls -1 dist/updev-*.whl 2>/dev/null | tail -1 || true)
     if [ -z "$WHEEL" ]; then
         say "휠 빌드"
-        run python3 -m pip wheel . --no-deps --no-build-isolation -w dist/
+        # --no-build-isolation reuses the system setuptools, which is what we
+        # want on a Pi: no download, no venv. But `license = "MIT"` in
+        # pyproject.toml is PEP 639 and needs setuptools >= 77, and Debian 12
+        # ships 66. So fall back to an isolated build, which fetches a new
+        # enough setuptools, rather than failing with an unreadable
+        # metadata-generation error.
+        if [ "$DRY_RUN" = 1 ]; then
+            note "would run: python3 -m pip wheel . --no-deps --no-build-isolation -w dist/"
+        elif ! python3 -m pip wheel . --no-deps --no-build-isolation -w dist/; then
+            note "시스템 setuptools 가 너무 오래됐다 — 격리 빌드로 재시도 (setuptools 를 내려받는다)"
+            run python3 -m pip wheel . --no-deps -w dist/
+        fi
         WHEEL=$(ls -1 dist/updev-*.whl 2>/dev/null | tail -1 || true)
     fi
     if [ -n "$WHEEL" ]; then
-        # The system Python is externally-managed, so --user is the supported
-        # path; sudo pip would be refused and pipx is not installed by default.
+        # Debian 12+ marks the system Python externally-managed (PEP 668), so
+        # `pip install` is refused — --user included. --break-system-packages is
+        # the documented override, and it is safe here for one specific reason:
+        # with --no-deps the only thing that lands is updev itself, under
+        # ~/.local, so nothing apt owns is touched or upgraded. A venv or pipx
+        # would be worse rather than safer — it would hide the apt-installed
+        # backends updev imports from system site-packages (picamera2, lgpio,
+        # smbus2), so the install would succeed and the hardware would go
+        # missing.
+        PIP_ARGS=(--user --force-reinstall --no-deps)
+        if python3 -c 'import os, sysconfig, sys; sys.exit(0 if os.path.exists(os.path.join(sysconfig.get_path("stdlib"), "EXTERNALLY-MANAGED")) else 1)'; then
+            PIP_ARGS+=(--break-system-packages)
+            note "PEP 668 환경 — --break-system-packages 로 설치 (updev 하나만, ~/.local 안으로)"
+        fi
         say "설치: $WHEEL"
-        run python3 -m pip install --user --force-reinstall --no-deps "$WHEEL"
+        run python3 -m pip install "${PIP_ARGS[@]}" "$WHEEL"
         note "~/.local/bin 이 PATH 에 있어야 'updev' 가 잡힌다:"
         note '  echo '"'"'export PATH="$HOME/.local/bin:$PATH"'"'"' >> ~/.bashrc'
     fi
@@ -114,7 +137,7 @@ fi
 
 say "그룹 확인"
 for grp in i2c spi gpio dialout plugdev video; do
-    if id -nG "$USER" | tr ' ' '\n' | grep -qx "$grp"; then
+    if id -nG "${USER:-$(id -un)}" | tr ' ' '\n' | grep -qx "$grp"; then
         note "OK   $grp"
     else
         note "없음 $grp   →  sudo usermod -aG $grp \$USER  (재로그인 필요)"
