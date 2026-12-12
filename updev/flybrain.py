@@ -267,12 +267,48 @@ _TAG_GLOMERULI = (
 _BUS_GLOMERULI = ("usb", "i2c", "spi", "serial", "net", "block")
 
 
-def _build_glomeruli() -> tuple[str, ...]:
-    """Name every input channel, once, in a fixed order.
+#: The receptor layer in the order it was grown, frozen as data.
+#:
+#: GLOM_SLOTS decouples the claws from the receptor *count*, but not from the
+#: receptor *order* — a claw points at slot 51, and what lives in slot 51 has
+#: to stay what it was. Deriving the order from `Kind` alone left that to an
+#: enum written for unrelated reasons: adding `Kind.IR` between `display` and
+#: `thermal` pushed `state:empty-bay` from slot 50 to 51, which re-pointed
+#: every claw past it and cost the empty-bay discrimination a third of its
+#: margin. Nothing in the fly was wrong; the layer had simply been renumbered
+#: underneath it.
+#:
+#: So the order is kept here instead of inferred, and the rule is append-only:
+#: a name in this tuple never moves and is never removed. A receptor whose
+#: source is gone stays as a silent slot, exactly like a reserved one.
+_FROZEN_GLOMERULI: tuple[str, ...] = (
+    'kind:host', 'kind:soc', 'kind:power', 'kind:storage', 'kind:usb',
+    'kind:i2c', 'kind:spi', 'kind:nfc', 'kind:serial', 'kind:camera',
+    'kind:gpio', 'kind:net-iface', 'kind:net-host', 'kind:bluetooth',
+    'kind:display', 'kind:thermal', 'kind:unknown', 'status:online',
+    'status:idle', 'status:degraded', 'status:disabled', 'status:absent',
+    'status:error', 'status:unknown', 'sev:info', 'sev:warn', 'sev:error',
+    'tag:hotplug', 'tag:storage', 'tag:input', 'tag:camera', 'tag:hub',
+    'tag:root-hub', 'tag:nvme', 'tag:sd-card', 'tag:read-only', 'tag:FUSB',
+    'tag:wireless', 'bus:usb', 'bus:i2c', 'bus:spi', 'bus:serial',
+    'bus:net', 'bus:block', 'census:population', 'census:issues',
+    'census:backends-down', 'state:usb-degraded', 'state:fs-pressure',
+    'state:thermal', 'state:empty-bay', 'state:disk-read', 'state:mounted'
+)
 
-    Order matters: it is the axis of the random projection. Adding a `Kind`
-    upstream changes this list, which changes the wiring — which is exactly
-    why the signature below is stored alongside a trained memory.
+
+def _build_glomeruli() -> tuple[str, ...]:
+    """Name every input channel, once, in append-only order.
+
+    Frozen names first, in their original slots. Receptors added since — a new
+    `Kind`, a new tag — go at the tail, into the reserved space, where they
+    disturb nothing: existing claws still point where they did, so a memory
+    trained before they existed stays valid and merely knows nothing about
+    them yet. That is what `compatible_layer` checks for, and it only holds
+    because of the ordering here.
+
+    Adding a receptor permanently? Append its name to `_FROZEN_GLOMERULI` too,
+    so the slot is recorded rather than recomputed.
     """
     names = [f"kind:{k}" for k in Kind]
     names += [f"status:{s}" for s in Status]
@@ -282,7 +318,13 @@ def _build_glomeruli() -> tuple[str, ...]:
     names += ["census:population", "census:issues", "census:backends-down"]
     names += ["state:usb-degraded", "state:fs-pressure", "state:thermal",
               "state:empty-bay", "state:disk-read", "state:mounted"]
-    return tuple(names)
+
+    ordered = list(_FROZEN_GLOMERULI)
+    known = set(ordered)
+    # A frozen name with no source left is kept, not dropped: its slot is a
+    # promise, and it reads zero exactly as a reserved slot does.
+    ordered += [n for n in names if n not in known]
+    return tuple(ordered)
 
 
 GLOMERULI: tuple[str, ...] = _build_glomeruli()

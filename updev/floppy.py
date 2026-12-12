@@ -28,7 +28,8 @@ import struct
 import time
 from dataclasses import dataclass
 
-__all__ = ["FLOPPY_SIZE", "FloppyImage", "boot_message", "build_image", "gallery"]
+__all__ = ["BOOT_BUDGET", "FLOPPY_SIZE", "FloppyImage", "boot_message",
+           "build_image", "gallery"]
 
 BYTES_PER_SECTOR = 512
 SECTORS_PER_CLUSTER = 1
@@ -48,6 +49,12 @@ DATA_CLUSTERS = TOTAL_SECTORS - FIRST_DATA_SECTOR
 
 BOOT_CODE_OFFSET = 0x3E          # where the BPB ends and our code begins
 SIGNATURE_OFFSET = 0x1FE
+
+#: Bytes available for boot code plus its message: everything between the end
+#: of the BPB and the 0x55AA signature. Derived here rather than in the GUI
+#: that displays it, so a headless board can report the budget without
+#: importing tkinter.
+BOOT_BUDGET = SIGNATURE_OFFSET - BOOT_CODE_OFFSET
 
 
 # --------------------------------------------------------------------------
@@ -255,7 +262,7 @@ def build_boot_code(message: str) -> bytes:
     struct.pack_into("<H", code, si_operand, 0x7C00 + message_offset)
 
     blob = bytes(code) + payload
-    budget = SIGNATURE_OFFSET - BOOT_CODE_OFFSET
+    budget = BOOT_BUDGET
     if len(blob) > budget:
         raise ValueError(
             f"boot sector overflows by {len(blob) - budget} bytes — "

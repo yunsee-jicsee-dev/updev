@@ -23,6 +23,7 @@ from pathlib import Path
 from tkinter import filedialog, messagebox
 
 from ..floppy import (
+    BOOT_BUDGET,
     FLOPPY_SIZE,
     boot_message,
     build_boot_code,
@@ -33,8 +34,6 @@ from ..floppy import (
 )
 from .base import COLORS, Editor, block_node, confirm_write, mono, notice
 
-#: Code + message have to fit between the BPB and the 0x55AA signature.
-BOOT_BUDGET = 0x1FE - 0x3E
 
 #: Raw block access is root:disk. The `disk` group would open every disk on the
 #: machine — raw read past every file permission, raw write over the root
