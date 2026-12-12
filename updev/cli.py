@@ -859,7 +859,12 @@ def usb_signatures(state: State):
 
 @cli.group()
 def floppy():
-    """Build a 1.44 MB floppy image that shows ASCII art instead of booting."""
+    """플로피 — 이미지를 만들고, 드라이브와 디스켓을 본다.
+
+    `make`/`show`/`boot`/`info` build and inspect 1.44 MB images. `drive` and
+    `surface` deal with the physical thing: what is attached, on which bus,
+    whether a disk is in it, and whether that disk still reads.
+    """
 
 
 @floppy.command("make")
@@ -1290,6 +1295,136 @@ def floppy_info(state: State, image):
 
     state.console.print(Panel(Group(head, Text(), listing), title=str(image),
                               title_align="left", border_style="cyan", box=box.ROUNDED))
+
+
+# ==========================================================================
+# floppy drive / surface — the physical drive, no brain required
+# ==========================================================================
+
+def _fdd_drives(state: State):
+    """Every floppy drive on the machine, USB or controller-attached."""
+    from .fdd import find_drives
+
+    return find_drives(state.scan())
+
+
+def _no_drives_panel() -> Panel:
+    return Panel(
+        Text("플로피 드라이브가 없습니다.\n\n"
+             "USB 플로피를 꽂으면 bInterfaceSubClass 0x04 (UFI) 로 확정 판정합니다. "
+             "플로피 컨트롤러 직결 드라이브는 /sys/block/fd* 로 찾는데, "
+             "파이에는 컨트롤러가 없으니 USB 쪽만 나옵니다.", style="dim"),
+        title="플로피 드라이브", title_align="left",
+        border_style="dim", box=box.ROUNDED,
+    )
+
+
+@floppy.command("drive")
+@pass_state
+def floppy_drive(state: State):
+    """물리 드라이브와 디스켓 — 붙었나, 들었나, 어느 버스인가.
+
+    Three questions that get run together and are not the same question:
+
+    \b
+      드라이브   is one attached at all
+      연결       USB (UFI, subclass 0x04) or a real floppy controller
+      디스켓     is there a disk in it, and is the geometry standard
+
+    An empty drive is the case worth being careful about: it does not
+    disappear, it reports zero capacity, and nothing in `lsblk` distinguishes
+    that from a drive you unplugged. Capacity is the presence test because it
+    is what the kernel actually gives us.
+
+    Reads metadata only. For whether the disk's surface still answers, which
+    costs a full pass over 2,880 sectors, use `updev floppy surface`.
+    """
+    from .fdd import medium_problems, read_medium
+
+    drives = _fdd_drives(state)
+    if not drives:
+        if state.as_json:
+            state.emit({"drives": []})
+        else:
+            state.console.print(_no_drives_panel())
+        return
+
+    payload = []
+    for drive in drives:
+        medium = read_medium(drive.node) if drive.has_medium and drive.node else None
+        problems = medium_problems(drive, medium, None)
+        payload.append({
+            "drive": drive.as_dict(),
+            "medium": medium.as_dict() if medium else None,
+            "problems": [{"message": m, "advice": a} for m, a in problems],
+        })
+        if not state.as_json:
+            state.console.print(_fdd_panel(
+                drive, medium, None, problems,
+                title="플로피 드라이브", problems_label="문제"))
+
+    if state.as_json:
+        state.emit({"drives": payload})
+
+
+@floppy.command("surface")
+@click.argument("node", required=False)
+@click.option("--budget", type=float, default=None,
+              help="Seconds to allow the scan (0 = no limit).")
+@pass_state
+def floppy_surface(state: State, node, budget):
+    """2,880 섹터를 다 읽어서 못 읽는 섹터를 찾는다. 읽기 전용.
+
+    The only way to know. A failing floppy reports full capacity and online
+    status right up to the sector you needed: the boot sector reads instantly
+    and the data area throws I/O errors, and `lsblk` says the device is fine
+    throughout. "The device is fine" and "your data is fine" are different
+    facts for this medium, and only one of them is cheap to check.
+
+    Slow on purpose, and slowest exactly where the damage is — a bad sector is
+    not just wrong, it is seconds of retries in the drive and in the USB
+    bridge. The scan reads whole tracks and only drops to one sector at a time
+    inside a track that failed, so good media costs a single pass.
+
+    NODE picks one drive (e.g. /dev/sdb); omit it to scan every drive that has
+    a disk in it. Nothing here writes to a disk.
+    """
+    from .fdd import DEFAULT_BUDGET, medium_problems, read_medium
+
+    drives = [d for d in _fdd_drives(state) if d.has_medium and d.node]
+    if node:
+        drives = [d for d in drives if d.node == node]
+    if not drives:
+        if state.as_json:
+            state.emit({"drives": []})
+        elif node:
+            state.console.print(Panel(
+                Text(f"{node} 에 디스켓이 든 플로피 드라이브가 없습니다.\n\n"
+                     "`updev floppy drive` 로 뭐가 붙었는지 확인하세요.", style="dim"),
+                title="플로피 표면 검사", title_align="left",
+                border_style="yellow", box=box.ROUNDED))
+        else:
+            state.console.print(_no_drives_panel())
+        return
+
+    payload = []
+    for drive in drives:
+        scan = _run_surface(state, drive, budget if budget is not None else DEFAULT_BUDGET)
+        medium = read_medium(drive.node)
+        problems = medium_problems(drive, medium, scan)
+        payload.append({
+            "drive": drive.as_dict(),
+            "medium": medium.as_dict() if medium else None,
+            "surface": scan.as_dict() if scan else None,
+            "problems": [{"message": m, "advice": a} for m, a in problems],
+        })
+        if not state.as_json:
+            state.console.print(_fdd_panel(
+                drive, medium, scan, problems,
+                title="플로피 표면 검사", problems_label="문제"))
+
+    if state.as_json:
+        state.emit({"drives": payload})
 
 
 # ==========================================================================
@@ -1994,19 +2129,26 @@ def _run_surface(state: State, drive, budget: float):
     return final
 
 
-def _fdd_panel(drive, medium, surface, problems) -> Panel:
-    from .fdd import FLOPPY_SIZE
+def _fdd_panel(drive, medium, surface, problems, *, title: str = "🪰  fdd",
+               problems_label: str = "측면뿔") -> Panel:
+    from .fdd import FLOPPY_SIZE, Transport
 
     head = Table.grid(padding=(0, 2))
     head.add_column(style="dim", justify="right", no_wrap=True)
     head.add_column()
     head.add_row("드라이브", Text(drive.label, style="bold"))
-    head.add_row("USB", Text(drive.usb_address or "-", style="dim"))
+    # The bus is read, not assumed — so it is reported as a finding like the
+    # other two, rather than as a USB address that is blank for half the
+    # drives that can exist.
+    if drive.transport is Transport.USB:
+        head.add_row("연결", Text(f"USB · {drive.usb_address or '주소 불명'}", style="dim"))
+    else:
+        head.add_row("연결", Text("플로피 컨트롤러 직결 (USB 아님)", style="dim"))
     head.add_row("장치", Text(drive.node or "(매체 없음)", style="dim"))
 
     if not drive.has_medium:
         head.add_row("디스켓", Text("없음 — 드라이브는 정상", style="yellow"))
-        return Panel(head, title="🪰  fdd", title_align="left",
+        return Panel(head, title=title, title_align="left",
                      border_style="yellow", box=box.ROUNDED)
 
     geometry = "1.44MB 표준" if drive.standard_geometry else f"{drive.size:,} 바이트"
@@ -2076,10 +2218,10 @@ def _fdd_panel(drive, medium, surface, problems) -> Panel:
         trouble.add_column("대응", style="dim", overflow="fold")
         for message, advice in problems:
             trouble.add_row(message, advice)
-        body += [Text("\n측면뿔", style="bold bright_red"), trouble]
+        body += [Text(f"\n{problems_label}", style="bold bright_red"), trouble]
 
     border = "bright_red" if problems else "bright_magenta"
-    return Panel(Group(*body), title="🪰  fdd", title_align="left",
+    return Panel(Group(*body), title=title, title_align="left",
                  border_style=border, box=box.ROUNDED)
 
 

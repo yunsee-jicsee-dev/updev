@@ -12,7 +12,7 @@ tiny, it runs offline, and it learns from a handful of examples.
 
 The circuit, as the connectome maps it, and what each stage does here:
 
-    receptor neurons  →  52 glomeruli        one per feature of the scan
+    receptor neurons  →  glomeruli           one per feature of the scan
               ↓            (antennal lobe)   divisive gain control
     projection neurons →  concentration-invariant code
               ↓

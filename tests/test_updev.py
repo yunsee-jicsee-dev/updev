@@ -9,6 +9,7 @@ Run with:  python3 -m unittest discover -s tests   (or pytest, if installed)
 
 from __future__ import annotations
 
+import io
 import json
 import unittest
 
@@ -2962,6 +2963,21 @@ class TestMediumReadback(unittest.TestCase):
 
 
 class TestDriveDiscovery(unittest.TestCase):
+    def setUp(self):
+        # An empty sysfs, so these cases answer for the USB path alone. Without
+        # it a machine that really has a floppy controller would fail them.
+        import tempfile
+        from pathlib import Path
+
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self._sysfs = Path(tmp.name)
+
+    def _find(self, scan):
+        from updev.fdd import find_drives
+
+        return find_drives(scan, sysfs=self._sysfs)
+
     def _scan(self, *, tags=("FUSB", "storage"), size=1_474_560, with_medium=True):
         drive = Device(uid="usb:3-2", kind=Kind.USB, name="TEAC", status=Status.ONLINE,
                        address="3-2", tags=list(tags))
@@ -2974,9 +2990,7 @@ class TestDriveDiscovery(unittest.TestCase):
         return ScanResult(devices=devices)
 
     def test_a_floppy_drive_is_found_with_its_medium(self):
-        from updev.fdd import find_drives
-
-        drives = find_drives(self._scan())
+        drives = self._find(self._scan())
         self.assertEqual(len(drives), 1)
         self.assertEqual(drives[0].node, "/dev/sdb")
         self.assertTrue(drives[0].has_medium)
@@ -2984,22 +2998,189 @@ class TestDriveDiscovery(unittest.TestCase):
 
     def test_a_drive_with_no_disk_reports_zero_capacity_not_absence(self):
         """The block device stays when the disk leaves; it just becomes 0 bytes."""
-        from updev.fdd import find_drives
-
-        drive = find_drives(self._scan(size=0))[0]
+        drive = self._find(self._scan(size=0))[0]
         self.assertFalse(drive.has_medium)
 
     def test_a_drive_the_kernel_exposes_no_node_for_is_still_reported(self):
-        from updev.fdd import find_drives
-
-        drive = find_drives(self._scan(with_medium=False))[0]
+        drive = self._find(self._scan(with_medium=False))[0]
         self.assertEqual(drive.node, "")
         self.assertFalse(drive.has_medium)
 
     def test_other_storage_is_not_mistaken_for_a_floppy(self):
+        self.assertEqual(self._find(self._scan(tags=("SUSB", "storage"))), [])
+
+
+class TestTransportIsRead(unittest.TestCase):
+    """Drive, disk and bus are three questions, and the bus is the one that
+    used to be assumed: `find_drives` only ever looked at USB, so "this floppy
+    is USB" was true by construction rather than by evidence."""
+
+    def setUp(self):
+        import tempfile
+        from pathlib import Path
+
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self._sysfs = Path(tmp.name)
+
+    def _fdc(self, name="fd0", sectors=2880):
+        node = self._sysfs / name
+        node.mkdir()
+        if sectors is not None:
+            (node / "size").write_text(f"{sectors}\n")
+        return node
+
+    def _usb_scan(self):
+        drive = Device(uid="usb:3-2", kind=Kind.USB, name="TEAC", status=Status.ONLINE,
+                       address="3-2", tags=["FUSB", "storage"])
+        medium = Device(uid="blk:sdb", kind=Kind.STORAGE, name="sdb",
+                        status=Status.ONLINE, node="/dev/sdb", parent="usb:3-2")
+        medium.metrics["size_bytes"] = float(1_474_560)
+        return ScanResult(devices=[drive, medium])
+
+    def test_a_usb_drive_reports_usb(self):
+        from updev.fdd import Transport, find_drives
+
+        drive = find_drives(self._usb_scan(), sysfs=self._sysfs)[0]
+        self.assertEqual(drive.transport, Transport.USB)
+
+    def test_a_controller_drive_is_found_although_no_usb_device_exists(self):
+        """The case the USB-only search could not see at all."""
+        from updev.fdd import Transport, find_drives
+
+        self._fdc()
+        drives = find_drives(ScanResult(devices=[]), sysfs=self._sysfs)
+        self.assertEqual(len(drives), 1)
+        self.assertEqual(drives[0].transport, Transport.FDC)
+        self.assertEqual(drives[0].node, "/dev/fd0")
+
+    def test_sysfs_sectors_become_bytes_and_a_standard_geometry(self):
         from updev.fdd import find_drives
 
-        self.assertEqual(find_drives(self._scan(tags=("SUSB", "storage"))), [])
+        self._fdc(sectors=2880)
+        drive = find_drives(ScanResult(devices=[]), sysfs=self._sysfs)[0]
+        self.assertEqual(drive.size, 1_474_560)
+        self.assertTrue(drive.has_medium)
+        self.assertTrue(drive.standard_geometry)
+
+    def test_an_empty_controller_drive_reports_no_medium(self):
+        from updev.fdd import find_drives
+
+        self._fdc(sectors=0)
+        drive = find_drives(ScanResult(devices=[]), sysfs=self._sysfs)[0]
+        self.assertFalse(drive.has_medium)
+
+    def test_a_drive_that_refuses_the_size_read_is_still_reported(self):
+        """An empty drive can error on the read instead of answering zero."""
+        from updev.fdd import find_drives
+
+        self._fdc(sectors=None)
+        drives = find_drives(ScanResult(devices=[]), sysfs=self._sysfs)
+        self.assertEqual(len(drives), 1)
+        self.assertFalse(drives[0].has_medium)
+
+    def test_both_kinds_are_reported_together(self):
+        from updev.fdd import Transport, find_drives
+
+        self._fdc()
+        drives = find_drives(self._usb_scan(), sysfs=self._sysfs)
+        self.assertEqual([d.transport for d in drives],
+                         [Transport.USB, Transport.FDC])
+
+    def test_a_missing_sysfs_is_not_an_error(self):
+        from updev.fdd import find_drives
+
+        self.assertEqual(
+            find_drives(ScanResult(devices=[]), sysfs=self._sysfs / "nope"), [])
+
+    def test_unrelated_block_devices_are_not_floppy_drives(self):
+        from updev.fdd import find_drives
+
+        for name in ("sda", "nvme0n1", "mmcblk0", "fdx"):
+            (self._sysfs / name).mkdir()
+        self.assertEqual(find_drives(ScanResult(devices=[]), sysfs=self._sysfs), [])
+
+
+class TestFloppyDriveCommands(unittest.TestCase):
+    """The drive and its disk are reachable without going through the fly.
+
+    `fdd` used to be exposed only as `updev fly floppy`, so reading a disk's
+    state meant loading a trained memory and getting a verdict alongside it.
+    """
+
+    def test_floppy_drive_is_a_command_of_its_own(self):
+        from click.testing import CliRunner
+
+        from updev.cli import cli
+
+        r = CliRunner().invoke(cli, ["--json", "floppy", "drive"])
+        self.assertEqual(r.exit_code, 0, r.output)
+        self.assertIn("drives", json.loads(r.output))
+
+    def test_floppy_surface_is_a_command_of_its_own(self):
+        from click.testing import CliRunner
+
+        from updev.cli import cli
+
+        r = CliRunner().invoke(cli, ["--json", "floppy", "surface"])
+        self.assertEqual(r.exit_code, 0, r.output)
+        self.assertIn("drives", json.loads(r.output))
+
+    def test_naming_a_node_with_no_disk_in_it_is_not_an_error(self):
+        from click.testing import CliRunner
+
+        from updev.cli import cli
+
+        r = CliRunner().invoke(cli, ["--json", "floppy", "surface", "/dev/sdz"])
+        self.assertEqual(r.exit_code, 0, r.output)
+        self.assertEqual(json.loads(r.output)["drives"], [])
+
+    def test_neither_command_needs_a_brain_file(self):
+        """The point of the extraction: no memory is loaded or written."""
+        import updev.flybrain as flybrain
+        from click.testing import CliRunner
+
+        from updev.cli import cli
+
+        calls = []
+        original = flybrain.load_brain
+        flybrain.load_brain = lambda *a, **k: calls.append(a) or original(*a, **k)
+        self.addCleanup(setattr, flybrain, "load_brain", original)
+
+        for args in (["floppy", "drive"], ["floppy", "surface"]):
+            CliRunner().invoke(cli, ["--json"] + args)
+        self.assertEqual(calls, [])
+
+
+class TestDrivePanelReportsTheBus(unittest.TestCase):
+    """The bus is a reading now, so it has to reach the panel."""
+
+    def _panel_text(self, drive):
+        from rich.console import Console
+
+        from updev.cli import _fdd_panel
+
+        console = Console(file=io.StringIO(), width=100, no_color=True,
+                          legacy_windows=False)
+        console.print(_fdd_panel(drive, None, None, []))
+        return console.file.getvalue()
+
+    def test_a_usb_drive_shows_its_usb_address(self):
+        from updev.fdd import Drive, Transport
+
+        text = self._panel_text(Drive(uid="usb:3-2", label="TEAC", node="/dev/sdb",
+                                      usb_address="3-2", size=1_474_560,
+                                      transport=Transport.USB))
+        self.assertIn("USB", text)
+        self.assertIn("3-2", text)
+
+    def test_a_controller_drive_says_it_is_not_usb(self):
+        from updev.fdd import Drive, Transport
+
+        text = self._panel_text(Drive(uid="fdc:fd0", label="fd0", node="/dev/fd0",
+                                      size=1_474_560, transport=Transport.FDC))
+        self.assertIn("컨트롤러", text)
+        self.assertIn("USB 아님", text)
 
 
 class TestMediumProblems(unittest.TestCase):
@@ -3306,6 +3487,94 @@ class TestVersionOneMigration(_FlyFixture):
         brain = load_brain(self.path)
         brain.save(self.path)
         self.assertGreaterEqual(json.loads(self.path.read_text())["version"], 2)
+
+
+class TestReceptorOrderIsAppendOnly(unittest.TestCase):
+    """The invariant GLOM_SLOTS exists to provide, now enforced.
+
+    Claws are wired to 64 fixed slots so that adding a receptor costs nothing:
+    it takes a reserved slot and every existing claw still points where it
+    did. That only holds if a receptor's slot never moves. Nothing checked it,
+    and the order was derived from the `Kind` enum — so adding `Kind.IR`
+    between `display` and `thermal` pushed `state:empty-bay` from slot 50 to
+    51, re-pointed every claw past it, and silently invalidated every memory
+    trained before the change. These tests are what that bug cost.
+    """
+
+    #: Digest of the frozen receptor order, pinned here so the check is
+    #: independent of the module. Comparing GLOMERULI against
+    #: _FROZEN_GLOMERULI would prove nothing — the former is built from the
+    #: latter, so the assertion holds however the frozen list is scrambled.
+    #:
+    #: Appending a name to the END of _FROZEN_GLOMERULI is the one safe edit;
+    #: update this digest in the same commit. Any other change moves slots and
+    #: invalidates every trained memory that exists, so it should cost a
+    #: failing test and a conversation.
+    FROZEN_DIGEST = "c394909243c832d2"
+    FROZEN_LENGTH = 53
+
+    def test_the_frozen_order_has_not_been_disturbed(self):
+        import hashlib
+
+        from updev.flybrain import _FROZEN_GLOMERULI
+
+        digest = hashlib.sha256(
+            "\n".join(_FROZEN_GLOMERULI).encode()).hexdigest()[:16]
+        self.assertEqual(
+            (digest, len(_FROZEN_GLOMERULI)),
+            (self.FROZEN_DIGEST, self.FROZEN_LENGTH),
+            "the frozen receptor order changed — if a name was appended at the "
+            "end, update FROZEN_DIGEST/FROZEN_LENGTH; anything else moves "
+            "slots and invalidates every trained memory",
+        )
+
+    def test_the_receptor_that_broke_is_back_in_its_slot(self):
+        """`state:empty-bay` is slot 50, which is what the claws expect."""
+        from updev.flybrain import GLOMERULI
+
+        self.assertEqual(GLOMERULI.index("state:empty-bay"), 50)
+
+    def test_every_frozen_receptor_is_still_fed_by_something(self):
+        """A dead frozen slot is legal but is almost always a typo.
+
+        Renaming a receptor appends the new name and leaves the old one
+        occupying its slot forever, which works and is invisible. Better to
+        fail here and have someone decide on purpose.
+        """
+        from updev.flybrain import _FROZEN_GLOMERULI, _raw_activation
+        from updev.core.model import ScanResult
+
+        fed = set(_raw_activation(ScanResult(devices=[])))
+        self.assertEqual([n for n in _FROZEN_GLOMERULI if n not in fed], [])
+
+    def test_a_new_kind_does_not_move_an_existing_receptor(self):
+        from updev.flybrain import GLOMERULI
+        from updev.core.model import Kind
+
+        # Whatever position IR holds in the enum, its receptor is at the tail.
+        self.assertIn("kind:ir", GLOMERULI)
+        self.assertGreater(GLOMERULI.index("kind:ir"),
+                           GLOMERULI.index("state:empty-bay"))
+        self.assertLess(list(Kind).index(Kind.IR), list(Kind).index(Kind.UNKNOWN))
+
+    def test_a_memory_trained_before_a_receptor_existed_still_loads(self):
+        from updev.flybrain import GLOMERULI, compatible_layer
+
+        older = list(GLOMERULI[:-1])
+        self.assertTrue(compatible_layer(older))
+
+    def test_a_memory_from_a_reordered_layer_is_refused(self):
+        from updev.flybrain import GLOMERULI, compatible_layer
+
+        swapped = list(GLOMERULI)
+        swapped[0], swapped[1] = swapped[1], swapped[0]
+        self.assertFalse(compatible_layer(swapped))
+
+    def test_the_layer_still_fits_the_wired_slots(self):
+        """Appending is free only while reserved slots remain."""
+        from updev.flybrain import GLOMERULI, GLOM_SLOTS
+
+        self.assertLessEqual(len(GLOMERULI), GLOM_SLOTS)
 
 
 class TestFlySmellsAnEject(unittest.TestCase):

@@ -25,7 +25,9 @@ Everything here is read-only. Nothing in this module writes to a disk.
 from __future__ import annotations
 
 import os
+import re
 from dataclasses import dataclass, field
+from enum import StrEnum
 from pathlib import Path
 from typing import Any, Iterator
 
@@ -38,6 +40,7 @@ __all__ = [
     "Drive",
     "Medium",
     "Surface",
+    "Transport",
     "find_drives",
     "read_medium",
     "surface_scan",
@@ -56,15 +59,32 @@ SYSTEM_SECTORS = 33
 # drives
 # --------------------------------------------------------------------------
 
+class Transport(StrEnum):
+    """What the drive is attached by.
+
+    Worth a type of its own because "is this a floppy?" is really three
+    separate questions that get run together: whether a *drive* is attached,
+    whether a *disk* is in it, and what the drive hangs off. The first two are
+    `Drive` and `has_medium`; this is the third. Keeping it explicit is the
+    difference between knowing a drive is USB and merely never having looked.
+    """
+
+    USB = "usb"          # a UFI drive on the USB bus
+    FDC = "fdc"          # a drive on a real floppy controller
+
+
 @dataclass(slots=True)
 class Drive:
-    """A USB floppy drive, and the block node its medium appears as."""
+    """A floppy drive, and the block node its medium appears as."""
 
     uid: str
     label: str
     node: str = ""                  # /dev/sdb, or "" when no medium is exposed
     usb_address: str = ""
     size: int = 0                   # bytes the kernel reports for the medium
+    #: USB by default because that is what the USB scan yields; the controller
+    #: path below sets it to FDC explicitly.
+    transport: Transport = Transport.USB
 
     @property
     def has_medium(self) -> bool:
@@ -86,28 +106,81 @@ class Drive:
             "node": self.node,
             "usb_address": self.usb_address,
             "size": self.size,
+            "transport": str(self.transport),
             "has_medium": self.has_medium,
             "standard_geometry": self.standard_geometry,
         }
 
 
-def find_drives(result: ScanResult) -> list[Drive]:
-    """Every floppy drive in a scan, with its medium attached.
+#: Where the kernel exposes drives on a real floppy controller.
+FDC_SYSFS = Path("/sys/block")
 
-    The drive is a USB device tagged FUSB by `usbclass.py`; the medium is a
-    block device that the storage backend already parented to it. Joining them
-    here means neither backend needs to know about floppies.
+_FDC_NAME = re.compile(r"fd\d+")
+
+
+def find_drives(result: ScanResult, *, sysfs: Path | None = None) -> list[Drive]:
+    """Every floppy drive on the machine, with its medium attached.
+
+    Two paths, because the two kinds of drive announce themselves in
+    completely different ways and neither can see the other:
+
+    * USB. The drive is a device tagged FUSB by `usbclass.py` — spec-forced
+      evidence, since bInterfaceSubClass 0x04 *is* the USB Floppy Interface.
+      Its medium is a block device the storage backend already parented to it,
+      so joining them here means neither backend needs to know about floppies.
+    * A floppy controller. Such a drive has no USB to signal with, so no USB
+      scan will ever find it; the kernel's `floppy` module exposing
+      /sys/block/fd0 is the only evidence there is.
+
+    A Raspberry Pi has no floppy controller, so the second path finds nothing
+    there. It is still worth walking: it is what turns "this drive is USB"
+    from an assumption into a reading.
     """
     drives: list[Drive] = []
     for dev in result.devices:
         if str(UsbClass.FUSB) not in dev.tags:
             continue
-        drive = Drive(uid=dev.uid, label=dev.label, usb_address=dev.address)
+        drive = Drive(uid=dev.uid, label=dev.label, usb_address=dev.address,
+                      transport=Transport.USB)
         block = _medium_for(dev, result)
         if block is not None:
             drive.node = block.node
             drive.size = int(block.metrics.get("size_bytes", 0))
         drives.append(drive)
+    drives += _find_controller_drives(sysfs if sysfs is not None else FDC_SYSFS)
+    return drives
+
+
+def _find_controller_drives(sysfs: Path) -> list[Drive]:
+    """Drives on the legacy controller, read straight out of sysfs.
+
+    `size` is in 512-byte sectors and is 0 with no disk in the drive — the
+    same convention the USB path gets from the storage backend, so
+    `has_medium` means one thing for both kinds of drive.
+    """
+    drives: list[Drive] = []
+    try:
+        entries = sorted(p for p in sysfs.iterdir() if _FDC_NAME.fullmatch(p.name))
+    except OSError:
+        # No /sys/block at all, or no permission to list it. Either way there
+        # is nothing to report, which is not the same as reporting nothing is
+        # there — but it is all we can say.
+        return drives
+    for entry in entries:
+        size = 0
+        try:
+            size = int((entry / "size").read_text().strip()) * SECTOR
+        except (OSError, ValueError):
+            # An empty drive can refuse the read outright rather than answer
+            # zero. Treated as no medium, which is what it is.
+            pass
+        drives.append(Drive(
+            uid=f"fdc:{entry.name}",
+            label=f"플로피 드라이브 ({entry.name}) — 컨트롤러 직결",
+            node=f"/dev/{entry.name}",
+            size=size,
+            transport=Transport.FDC,
+        ))
     return drives
 
 
